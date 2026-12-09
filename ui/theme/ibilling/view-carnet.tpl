@@ -51,6 +51,7 @@
                         <th>Vencimento</th>
                         <th>Valor</th>
                         <th>Situação</th>
+                        <th>Baixa no sistema</th>
                         <th>Linha digitável</th>
                         <th class="text-right">Boleto</th>
                     </tr>
@@ -78,13 +79,22 @@
                                     {else}{$item_status}{/if}
                                 </span>
                             </td>
+                            <td>
+                                {if $item['transaction_id'] gt 0}
+                                    <a href="{$_url}transactions/manage/{$item['transaction_id']}/" class="label label-success">Fatura #{$item['invoice_id']} liquidada</a>
+                                {elseif $item['settlement_error'] neq ''}
+                                    <span class="label label-danger" title="{$item['settlement_error']}">Pendente de baixa</span>
+                                {else}
+                                    <span class="text-muted">Aguardando pagamento</span>
+                                {/if}
+                            </td>
                             <td style="font-family: monospace">{$item['identification_field']}</td>
                             <td class="text-right">
                                 {if $item['bank_slip_url'] neq ''}<a href="{$item['bank_slip_url']}" target="_blank" class="btn btn-default btn-xs"><i class="fa fa-file-pdf-o"></i> Abrir</a>{/if}
                             </td>
                         </tr>
                     {foreachelse}
-                        <tr><td colspan="6" class="text-center">As parcelas ainda não foram importadas do Asaas.</td></tr>
+                        <tr><td colspan="7" class="text-center">As parcelas ainda não foram importadas do Asaas.</td></tr>
                     {/foreach}
                     </tbody>
                 </table>

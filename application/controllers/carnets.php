@@ -1,5 +1,7 @@
 <?php
 
+require_once 'application/plugins/whatsapp/whatsApp.php';
+
 $action = isset($routes[1]) && $routes[1] !== '' ? $routes[1] : 'list';
 
 if ($action !== 'webhook') {
@@ -40,11 +42,30 @@ function carnets_schema()
         `bank_slip_url` text NULL,
         `invoice_url` text NULL,
         `paid_at` datetime DEFAULT NULL,
+        `invoice_id` int(11) DEFAULT NULL,
+        `transaction_id` int(11) DEFAULT NULL,
+        `credited_at` datetime DEFAULT NULL,
+        `settlement_error` varchar(500) NOT NULL DEFAULT '',
         `updated_at` datetime NOT NULL,
         PRIMARY KEY (`id`),
         UNIQUE KEY `asaas_payment_id` (`asaas_payment_id`),
         KEY `carnet_id` (`carnet_id`)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8");
+
+    $columns = array(
+        'invoice_id' => "int(11) DEFAULT NULL",
+        'transaction_id' => "int(11) DEFAULT NULL",
+        'credited_at' => "datetime DEFAULT NULL",
+        'settlement_error' => "varchar(500) NOT NULL DEFAULT ''"
+    );
+    foreach ($columns as $name => $definition) {
+        $column = ORM::for_table('sys_carnet_installments')
+            ->raw_query("SHOW COLUMNS FROM `sys_carnet_installments` LIKE ?", array($name))
+            ->find_one();
+        if (!$column) {
+            ORM::execute("ALTER TABLE `sys_carnet_installments` ADD COLUMN `$name` $definition");
+        }
+    }
 }
 
 function asaas_base_url()
@@ -282,6 +303,162 @@ function carnets_recalculate_status($carnet_id)
     $carnet->save();
 }
 
+function carnets_whatsapp_number($number)
+{
+    $number = carnets_digits($number);
+    if ($number !== '' && substr($number, 0, 2) !== '55') $number = '55' . $number;
+    return $number;
+}
+
+function carnets_notify_settlement($invoice, $transaction, $contact, $amount)
+{
+    try {
+        $whats = new WhatsApp();
+        $client_number = $contact ? carnets_whatsapp_number($contact['phone']) : '';
+        $amount_br = number_format($amount, 2, ',', '.');
+
+        if ($client_number !== '') {
+            $whats->Send(
+                "Pagamento confirmado\n\nOlá " . $contact['account'] . ", recebemos R$ " . $amount_br .
+                " referente à sua fatura #" . $invoice['id'] . ".\n\n" .
+                APP_URL . "/?ng=client/iview/" . $invoice['id'] . "/token_" . $invoice['vtoken'],
+                $client_number,
+                ''
+            );
+        }
+
+        $admins = ORM::for_table('sys_users')->find_many();
+        foreach ($admins as $admin) {
+            $admin_number = carnets_whatsapp_number($admin['phonenumber']);
+            if ($admin_number === '') continue;
+            $whats->Send(
+                "Pagamento Asaas confirmado\n\nOlá " . $admin['fullname'] . ", foi recebido R$ " . $amount_br .
+                " de " . $invoice['account'] . " e a fatura #" . $invoice['id'] . " foi atualizada.\n\n" .
+                APP_URL . "/?ng=transactions/manage/" . $transaction['id'],
+                $admin_number,
+                ''
+            );
+        }
+    } catch (Exception $e) {
+        error_log('Falha ao notificar recebimento Asaas: ' . $e->getMessage());
+    }
+}
+
+function carnets_settle_installment($item_id, $payment = array())
+{
+    $paid_statuses = array('RECEIVED', 'CONFIRMED', 'RECEIVED_IN_CASH');
+    $db = ORM::get_db();
+    $invoice = null;
+    $transaction = null;
+    $contact = null;
+    $amount = 0;
+
+    try {
+        $db->beginTransaction();
+
+        $item = ORM::for_table('sys_carnet_installments')
+            ->raw_query('SELECT * FROM `sys_carnet_installments` WHERE `id` = ? FOR UPDATE', array($item_id))
+            ->find_one();
+        if (!$item || !in_array($item['status'], $paid_statuses, true)) {
+            $db->rollBack();
+            return false;
+        }
+        if (!empty($item['credited_at']) || (int) $item['transaction_id'] > 0) {
+            $db->commit();
+            return true;
+        }
+
+        $carnet = ORM::for_table('sys_carnets')->find_one($item['carnet_id']);
+        if (!$carnet) throw new Exception('Carnê da parcela não encontrado.');
+
+        $invoice = ORM::for_table('sys_invoices')
+            ->where('userid', $carnet['userid'])
+            ->where_in('status', array('Unpaid', 'Partially Paid'))
+            ->order_by_asc('duedate')
+            ->order_by_asc('id')
+            ->find_one();
+
+        if (!$invoice) {
+            $item->settlement_error = 'Nenhuma fatura aberta encontrada para o cliente.';
+            $item->updated_at = date('Y-m-d H:i:s');
+            $item->save();
+            $db->commit();
+            return false;
+        }
+
+        $amount = isset($payment['value']) ? (float) $payment['value'] : (float) $item['value'];
+        if ($amount <= 0) throw new Exception('Valor recebido inválido.');
+
+        $current_credit = (float) $invoice['credit'];
+        $pending = max(0, (float) $invoice['total'] - $current_credit);
+        $invoice->credit = round($current_credit + $amount, 2);
+        if ($amount + 0.009 >= $pending) {
+            $invoice->status = 'Paid';
+        } else {
+            $invoice->status = 'Partially Paid';
+        }
+        $invoice->save();
+
+        $transaction = ORM::for_table('sys_transactions')->create();
+        $transaction->account = $invoice['account'];
+        $transaction->type = 'Income';
+        $transaction->category = 'Boleto';
+        $transaction->method = 'Boleto';
+        $transaction->description = 'Recebimento via Boleto Asaas: ' . $invoice['account'];
+        $transaction->amount = $amount;
+        $transaction->cr = $amount;
+        $transaction->dr = '0.00';
+        $transaction->bal = $amount;
+        $transaction->payer = $invoice['account'];
+        $transaction->payerid = $carnet['userid'];
+        $transaction->payee = '';
+        $transaction->payeeid = 0;
+        $transaction->iid = $invoice['id'];
+        $transaction->ref = $item['asaas_payment_id'];
+        $transaction->tags = '';
+        $transaction->tax = '0.00';
+        $transaction->source = 'Asaas';
+        $transaction->status = 'Cleared';
+        $transaction->date = !empty($payment['paymentDate'])
+            ? date('Y-m-d', strtotime($payment['paymentDate']))
+            : date('Y-m-d');
+        $transaction->updated_at = date('Y-m-d H:i:s');
+        $transaction->updated_by = 0;
+        $transaction->save();
+
+        $item->invoice_id = $invoice['id'];
+        $item->transaction_id = $transaction->id();
+        $item->credited_at = date('Y-m-d H:i:s');
+        $item->settlement_error = '';
+        $item->updated_at = date('Y-m-d H:i:s');
+        $item->save();
+
+        $contact = ORM::for_table('crm_accounts')->find_one($carnet['userid']);
+        $db->commit();
+    } catch (Exception $e) {
+        if ($db->inTransaction()) $db->rollBack();
+        error_log('Falha ao contabilizar parcela Asaas #' . $item_id . ': ' . $e->getMessage());
+        throw $e;
+    }
+
+    carnets_notify_settlement($invoice, $transaction, $contact, $amount);
+    return true;
+}
+
+function carnets_process_paid_installments($carnet_id)
+{
+    $items = ORM::for_table('sys_carnet_installments')
+        ->where('carnet_id', $carnet_id)
+        ->where_in('status', array('RECEIVED', 'CONFIRMED', 'RECEIVED_IN_CASH'))
+        ->find_many();
+
+    foreach ($items as $item) {
+        if (empty($item['credited_at']) && (int) $item['transaction_id'] === 0) {
+            carnets_settle_installment($item['id']);
+        }
+    }
+}
+
 carnets_schema();
 
 if ($action === 'webhook') {
@@ -303,6 +480,18 @@ if ($action === 'webhook') {
             $item->updated_at = date('Y-m-d H:i:s');
             $item->save();
             carnets_recalculate_status($item['carnet_id']);
+
+            if (in_array($item['status'], array('RECEIVED', 'CONFIRMED', 'RECEIVED_IN_CASH'), true)) {
+                try {
+                    if (!carnets_settle_installment($item['id'], $payment)) {
+                        http_response_code(500);
+                        exit('Settlement pending');
+                    }
+                } catch (Exception $e) {
+                    http_response_code(500);
+                    exit('Settlement failed');
+                }
+            }
         }
     }
     http_response_code(200);
@@ -435,7 +624,8 @@ switch ($action) {
         try {
             carnets_save_installments($carnet, carnets_installment_payments($carnet['asaas_installment_id']));
             carnets_recalculate_status($id);
-            r2(U . 'carnets/view/' . $id . '/', 's', 'Situações atualizadas pelo Asaas.');
+            carnets_process_paid_installments($id);
+            r2(U . 'carnets/view/' . $id . '/', 's', 'Situações e pagamentos atualizados pelo Asaas.');
         } catch (Exception $e) {
             r2(U . 'carnets/view/' . $id . '/', 'e', $e->getMessage());
         }
