@@ -28,9 +28,11 @@
 
                             <td>
                                 <a href="{$_url}settings/pg-conf/{$ds['id']}/">
-                                    {if $ds['logo'] neq ''}
+                                    {if $ds['processor'] eq 'asaas'}
+                                        <span class="label label-info" style="font-size: 14px; padding: 8px 12px;">ASAAS</span>
+                                    {elseif $ds['logo'] neq ''}
                                         <img src="{$app_url}{$ds['logo']}">
-                                        {else}
+                                    {else}
                                         <img src="{$app_url}ui/lib/imgs/pg/{$ds['processor']}.png">
                                     {/if}
 
@@ -38,7 +40,7 @@
                             </td>
                             <td><a href="{$_url}settings/pg-conf/{$ds['id']}/">{$ds['name']}</a> </td>
                             <td>{$ds['settings']}</td>
-                            <td>{$ds['value']}</td>
+                            <td>{if $ds['processor'] eq 'asaas'}<em>Credencial protegida</em>{else}{$ds['value']}{/if}</td>
 
                             <td>
                                 {if $ds['status'] eq 'Inactive'}

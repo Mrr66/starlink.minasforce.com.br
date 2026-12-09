@@ -36,7 +36,7 @@
 
 
     {$admin_extra_nav[1]}
-
+<!--
     {if has_access($user->roleid,'companies','view')}
     <li class="{if $_application_menu eq 'contacts'}active{/if}">
         <a href="#"><i class="material-icons">router</i> <span class="nav-label">{$_L['Ap CPE']}</span><span class="fa arrow"></span></a>
@@ -48,7 +48,7 @@
         </ul>
     </li>
     {/if}
-
+-->
     {if has_access($user->roleid,'customers')}
     <li class="{if $_application_menu eq 'contacts'}active{/if}">
         <a href="#"><i class="icon-users"></i> <span class="nav-label">{$_L['Customers']}</span><span class="fa arrow"></span></a>
@@ -111,6 +111,8 @@
                         <li><a href="{$_url}invoices/add/">{$_L['New Invoice']}</a></li>
                         <li><a href="{$_url}invoices/list-recurring/">{$_L['Recurring Invoices']}</a></li>
                         <li><a href="{$_url}invoices/add/recurring/">{$_L['New Recurring Invoice']}</a></li>
+                        <li><a href="{$_url}carnets/list/"><i class="fa fa-book"></i> Carnês</a></li>
+                        <li><a href="{$_url}carnets/add/"><i class="fa fa-plus"></i> Novo carnê</a></li>
                     {/if}
 
                     {if $_c['quotes'] eq '1'}

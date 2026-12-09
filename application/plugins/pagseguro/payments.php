@@ -18,14 +18,22 @@ switch ($action) {
     case 'pix':
         $id         = $routes[3];
         $invoice    = ORM::for_table('sys_invoices')->find_one($id);
+        $token      = isset($routes[4]) ? str_replace('token_', '', $routes[4]) : '';
+        if (!$invoice || $token === '' || $token !== $invoice->vtoken) {
+            exit('Fatura ou token invalido.');
+        }
+        if ($invoice->status === 'Paid' || $invoice->status === 'Cancelled') {
+            r2(U.'client/iview/'. $invoice->id .'/token_'. $invoice->vtoken .'/');
+        }
         $user       = ORM::for_table('crm_accounts')->find_one($invoice['userid']);
+        $amount_due = max(0, floatval($invoice->total) - floatval($invoice->credit));
         $timestamp = strtotime($invoice->date_of_expiration);
         $dateOld = date('Y-m-d H:i', $timestamp);
         $dataAnterior = new DateTime($dateOld);
         $agora = new DateTime(date('Y-m-d H:i'));
         if(!is_null($invoice->date_of_expiration) && $dataAnterior > $agora){
             //Retorna os dados do pagamento salvo no banco de dados
-           
+
             $json = get_payload_mercadopago('/v1/payments/'.$invoice->payment_id, $processor);
             $d = json_decode($json);
         }
@@ -34,7 +42,7 @@ switch ($action) {
             //Gerar um novo pagamento
             $invoiceItem    = ORM::for_table('sys_invoiceitems')->where("invoiceid", $id)->find_one();
             $dataPayment = array(
-                "transaction_amount" => floatval($invoice->total),
+                "transaction_amount" => $amount_due,
                 "date_of_expiration" => date('Y-m-d\TH:i:s.vP', strtotime(date('Y-m-d H:i') . ' +2 hours')), //O Usuario tem uma hora para pagar o PIX.
                 "payment_method_id" => "pix",
                 "external_reference" => $invoice->id,
@@ -68,7 +76,7 @@ switch ($action) {
                         "picture_url" => null,
                         "category_id" => "Pagamento-super",
                         "quantity" => $invoiceItem->qty,
-                        "unit_price" => floatval($invoice->total),
+                        "unit_price" => $amount_due,
                         "event_date" =>  date('Y-m-d\TH:i:s.vP', strtotime(date('Y-m-d H:i')))
                     ))
                 )
@@ -79,7 +87,7 @@ switch ($action) {
             $invoice->payment_id = $d->id;
             $invoice->save();
         }
-        
+
         //var_dump($d->id);
         $js     = 'application/plugins/pagseguro/views/js/';
         $ui->assign('_include','pix');

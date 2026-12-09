@@ -4,6 +4,118 @@ $url_base_inter = "https://apis.bancointer.com.br/openbanking/v1/certificado/bol
 $keyFile = "/usr/share/nginx/pagamentosuper.minasforce.com.br/application/controllers/API_Chave.key";
 $certFile = "/usr/share/nginx/pagamentosuper.minasforce.com.br/application/controllers/API_Certificado.crt";
 
+function client_asaas_gateway()
+{
+    return ORM::for_table('sys_pg')
+        ->where('processor', 'asaas')
+        ->where('status', 'Active')
+        ->order_by_desc('id')
+        ->find_one();
+}
+
+function client_asaas_base_url($gateway)
+{
+    return strtolower($gateway['mode']) === 'live'
+        ? 'https://api.asaas.com/v3'
+        : 'https://api-sandbox.asaas.com/v3';
+}
+
+function client_asaas_request($gateway, $method, $path, $payload = null, $idempotency_key = '')
+{
+    if (!$gateway || trim($gateway['value']) === '') {
+        throw new Exception('O gateway Asaas não está configurado.');
+    }
+
+    $headers = array(
+        'accept: application/json',
+        'access_token: ' . $gateway['value'],
+        'User-Agent: TrevoDoAcabamento/1.0'
+    );
+    if ($idempotency_key !== '') $headers[] = 'asaas-idempotency-key: ' . $idempotency_key;
+
+    $ch = curl_init(client_asaas_base_url($gateway) . $path);
+    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+    curl_setopt($ch, CURLOPT_CUSTOMREQUEST, strtoupper($method));
+    curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 15);
+    curl_setopt($ch, CURLOPT_TIMEOUT, 60);
+    if ($payload !== null) {
+        $headers[] = 'content-type: application/json';
+        curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($payload));
+    }
+    curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
+    $body = curl_exec($ch);
+    $curl_error = curl_error($ch);
+    $http_code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+
+    if ($body === false || $curl_error !== '') throw new Exception('Falha de comunicação com o Asaas: ' . $curl_error);
+    $decoded = json_decode($body, true);
+    if ($http_code < 200 || $http_code >= 300) {
+        $message = 'O Asaas recusou a operação.';
+        if (!empty($decoded['errors']) && is_array($decoded['errors'])) {
+            $messages = array();
+            foreach ($decoded['errors'] as $error) {
+                if (!empty($error['description'])) $messages[] = $error['description'];
+            }
+            if ($messages) $message = implode(' ', $messages);
+        }
+        throw new Exception($message);
+    }
+    if (!is_array($decoded)) throw new Exception('Resposta inválida recebida do Asaas.');
+    return $decoded;
+}
+
+function client_asaas_schema()
+{
+    ORM::execute("CREATE TABLE IF NOT EXISTS `sys_asaas_invoice_payments` (
+        `id` int(11) NOT NULL AUTO_INCREMENT,
+        `invoice_id` int(11) NOT NULL,
+        `environment` varchar(20) NOT NULL,
+        `asaas_payment_id` varchar(80) NOT NULL,
+        `invoice_url` text NULL,
+        `status` varchar(40) NOT NULL DEFAULT 'PENDING',
+        `value` decimal(18,2) NOT NULL DEFAULT 0.00,
+        `credited_at` datetime DEFAULT NULL,
+        `created_at` datetime NOT NULL,
+        `updated_at` datetime NOT NULL,
+        PRIMARY KEY (`id`),
+        UNIQUE KEY `invoice_environment` (`invoice_id`,`environment`),
+        UNIQUE KEY `asaas_payment_id` (`asaas_payment_id`)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8");
+}
+
+function client_asaas_digits($value)
+{
+    return preg_replace('/\D+/', '', (string) $value);
+}
+
+function client_asaas_customer($gateway, $contact)
+{
+    $external_reference = 'trevo-contact-' . $contact['id'];
+    $found = client_asaas_request($gateway, 'GET', '/customers?externalReference=' . urlencode($external_reference));
+    if (!empty($found['data'][0]['id'])) return $found['data'][0]['id'];
+
+    $document = client_asaas_digits($contact['document']);
+    if (!in_array(strlen($document), array(11, 14), true)) {
+        throw new Exception('O cliente precisa possuir CPF ou CNPJ cadastrado.');
+    }
+    $payload = array(
+        'name' => $contact['account'],
+        'cpfCnpj' => $document,
+        'email' => $contact['email'],
+        'mobilePhone' => client_asaas_digits($contact['phone']),
+        'postalCode' => client_asaas_digits($contact['zip']),
+        'address' => $contact['address'],
+        'addressNumber' => 'S/N',
+        'externalReference' => $external_reference,
+        'notificationDisabled' => true
+    );
+    $payload = array_filter($payload, function ($value) { return $value !== ''; });
+    $created = client_asaas_request($gateway, 'POST', '/customers', $payload);
+    if (empty($created['id'])) throw new Exception('O Asaas não retornou o identificador do cliente.');
+    return $created['id'];
+}
+
 $ui->assign('_application_menu', 'invoices');
 $ui->assign('_st', 'Invoices');
 $ui->assign('_title', $config['CompanyName']);
@@ -74,6 +186,8 @@ switch ($action) {
             $ui->assign('i_due', $i_due);
             $pgs = ORM::for_table('sys_pg')->where('status','Active')->order_by_asc('sorder')->find_many();
             $ui->assign('pgs',$pgs);
+            $asaas_pg = client_asaas_gateway();
+            $ui->assign('payment_gateway_processor', $asaas_pg ? 'asaas' : '');
             $cf = ORM::for_table('crm_customfields')->where('showinvoice','Yes')->order_by_asc('id')->find_many();
             $ui->assign('cf',$cf);
 
@@ -430,6 +544,11 @@ $mpdf->watermark_font = 'Sun-ExtA';
 
 
             switch ($pg){
+
+                case 'asaas':
+                    header('Location: ' . U . 'client/asaas_checkout/' . $d['id'] . '/token_' . $d['vtoken']);
+                    exit;
+                    break;
 
                 case 'paypal':
 
@@ -1066,6 +1185,101 @@ $mpdf->watermark_font = 'Sun-ExtA';
             exit;
         }
 
+        break;
+
+    case 'asaas_checkout':
+    case 'asaas_pix':
+    case 'asaas_boleto':
+        try {
+            $id = isset($routes[2]) ? (int) $routes[2] : 0;
+            $token = isset($routes[3]) ? str_replace('token_', '', $routes[3]) : '';
+            $d = ORM::for_table('sys_invoices')->find_one($id);
+            if (!$d || $token === '' || $token !== $d['vtoken']) {
+                throw new Exception('Fatura ou token invalido.');
+            }
+
+            $gateway = client_asaas_gateway();
+            if (!$gateway) throw new Exception('O gateway Asaas nao esta ativo.');
+
+            if ($action === 'asaas_pix') {
+                $mercado_pago = ORM::for_table('sys_pg')
+                    ->where('processor', 'pagseguro')
+                    ->where('status', 'Active')
+                    ->find_one();
+                if (!$mercado_pago || trim($mercado_pago['value']) === '') {
+                    throw new Exception('O Mercado Pago nao esta ativo e configurado.');
+                }
+                header('Location: ' . U . 'pagseguro/payments/pix/' . $d['id'] . '/token_' . $d['vtoken']);
+                exit;
+            }
+
+            client_asaas_schema();
+            $environment = strtolower($gateway['mode']) === 'live' ? 'production' : 'sandbox';
+            $payment = ORM::for_table('sys_asaas_invoice_payments')
+                ->where('invoice_id', $d['id'])
+                ->where('environment', $environment)
+                ->find_one();
+            $ui->assign('invoice', $d);
+            $ui->assign('amount_due', max(0, (float) $d['total'] - (float) $d['credit']));
+            $ui->assign('amount_due_br', number_format(max(0, (float) $d['total'] - (float) $d['credit']), 2, ',', '.'));
+            $ui->assign('due_date_br', ($d['duedate'] && $d['duedate'] !== '0000-00-00') ? date('d/m/Y', strtotime($d['duedate'])) : '-');
+            $ui->assign('checkout_token', $token);
+
+            if ($action === 'asaas_boleto') {
+                $charge = null;
+                if ($payment && trim($payment['asaas_payment_id']) !== '') {
+                    $charge = client_asaas_request($gateway, 'GET', '/payments/' . rawurlencode($payment['asaas_payment_id']));
+                } else {
+                    $external_reference = 'trevo-invoice-' . $d['id'];
+                    $existing = client_asaas_request($gateway, 'GET', '/payments?externalReference=' . urlencode($external_reference));
+                    $charge = !empty($existing['data'][0]) ? $existing['data'][0] : null;
+                    if (!$charge) {
+                        $contact = ORM::for_table('crm_accounts')->find_one($d['userid']);
+                        $customer_id = client_asaas_customer($gateway, $contact);
+                        $description = 'Fatura #' . $d['id'];
+                        $first_item = ORM::for_table('sys_invoiceitems')->where('invoiceid', $d['id'])->order_by_asc('id')->find_one();
+                        if ($first_item && trim($first_item['description']) !== '') $description .= ' - ' . $first_item['description'];
+                        $charge = client_asaas_request($gateway, 'POST', '/payments', array(
+                            'customer' => $customer_id,
+                            'billingType' => 'BOLETO',
+                            'value' => round(max(0, (float) $d['total'] - (float) $d['credit']), 2),
+                            'dueDate' => ($d['duedate'] && $d['duedate'] !== '0000-00-00') ? $d['duedate'] : date('Y-m-d'),
+                            'description' => substr($description, 0, 500),
+                            'externalReference' => $external_reference,
+                            'postalService' => false
+                        ), 'trevo-invoice-' . $d['id'] . '-' . $environment);
+                    }
+
+                    if (empty($charge['id']) || empty($charge['invoiceUrl'])) {
+                        throw new Exception('O Asaas nao retornou o endereco da cobranca.');
+                    }
+                    if (!$payment) $payment = ORM::for_table('sys_asaas_invoice_payments')->create();
+                    $payment->invoice_id = $d['id'];
+                    $payment->environment = $environment;
+                    $payment->asaas_payment_id = $charge['id'];
+                    $payment->invoice_url = $charge['invoiceUrl'];
+                    $payment->status = isset($charge['status']) ? $charge['status'] : 'PENDING';
+                    $payment->value = isset($charge['value']) ? $charge['value'] : max(0, (float) $d['total'] - (float) $d['credit']);
+                    if (!$payment['created_at']) $payment->created_at = date('Y-m-d H:i:s');
+                    $payment->updated_at = date('Y-m-d H:i:s');
+                    $payment->save();
+                }
+
+                $boleto_url = !empty($charge['bankSlipUrl']) ? $charge['bankSlipUrl'] : $payment['invoice_url'];
+                if (!$boleto_url) throw new Exception('O Asaas nao retornou o boleto.');
+                header('Location: ' . $boleto_url);
+                exit;
+            }
+
+            $ui->display('asaas-checkout.tpl');
+            exit;
+        } catch (Exception $e) {
+            if (!empty($d)) {
+                r2(U . 'client/iview/' . $d['id'] . '/token_' . $d['vtoken'], 'e', $e->getMessage());
+            }
+            echo htmlspecialchars($e->getMessage(), ENT_QUOTES, 'UTF-8');
+            exit;
+        }
         break;
 
     /*

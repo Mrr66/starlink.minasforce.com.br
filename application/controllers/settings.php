@@ -1556,8 +1556,25 @@ $( "#email_method" ).change(function() {
             r2(U."dashboard",'e',$_L['You do not have permission']);
         }
 
-
-
+        $asaas = ORM::for_table('sys_pg')->where('processor', 'asaas')->find_one();
+        if (!$asaas) {
+            $asaas = ORM::for_table('sys_pg')->create();
+            $asaas->name = 'Asaas';
+            $asaas->settings = 'Chave da API';
+            $asaas->value = '';
+            $asaas->processor = 'asaas';
+            $asaas->ins = 'Carnês e boletos';
+            $asaas->c1 = '';
+            $asaas->c2 = '';
+            $asaas->c3 = '';
+            $asaas->c4 = '';
+            $asaas->c5 = '';
+            $asaas->status = 'Inactive';
+            $asaas->sorder = 7;
+            $asaas->logo = '';
+            $asaas->mode = 'Sandbox';
+            $asaas->save();
+        }
 
         $d = ORM::for_table('sys_pg')->order_by_asc('sorder')->find_many();
         $ui->assign('d',$d);
@@ -1573,6 +1590,9 @@ $( "#email_method" ).change(function() {
 
     case 'pg-conf':
         $ui->assign('content_inner',inner_contents($config['c_cache']));
+        if($user['user_type'] != 'Admin'){
+            r2(U."dashboard",'e',$_L['You do not have permission']);
+        }
         $pg = $routes['2'];
         $d = ORM::for_table('sys_pg')->find_one($pg);
         if($d){
@@ -1630,6 +1650,20 @@ $( "#email_method" ).change(function() {
                     $label['value'] = 'API Key';
                     $label['c1'] = $_L['Currency Code'];
 
+
+                    break;
+
+                case 'asaas':
+
+                    $label['value'] = 'Chave da API';
+                    $label['c1'] = 'Token do webhook';
+                    $label['mode'] = true;
+                    $input['value'] = '<input type="password" class="form-control" id="value" name="value" value="" autocomplete="new-password" placeholder="Deixe vazio para manter a chave atual">';
+                    $input['c1'] = '<input type="password" class="form-control" id="c1" name="c1" value="" autocomplete="new-password" placeholder="Deixe vazio para manter o token atual">';
+                    $help_txt['value'] = ($d['value'] !== '' ? '<span class="label label-success">Chave cadastrada</span> ' : '<span class="label label-danger">Chave não cadastrada</span> ') . 'Use a chave correspondente ao ambiente selecionado. Deixe vazio para manter a atual.';
+                    $help_txt['c1'] = ($d['c1'] !== '' ? '<span class="label label-success">Token cadastrado</span> ' : '<span class="label label-danger">Token não cadastrado</span> ') . 'Informe o mesmo token configurado no webhook do Asaas. Deixe vazio para manter o atual.';
+                    $help_txt['mode'] = 'Utilize Sandbox para homologação e Live somente em produção.';
+                    $extra_panel = '<div class="panel panel-default"><div class="panel-heading"><h3 class="panel-title">Webhook</h3></div><div class="panel-body"><p>Configure no Asaas a URL:</p><code>' . APP_URL . '/?ng=carnets/webhook/</code></div></div>';
 
                     break;
 
@@ -1708,6 +1742,9 @@ $( "#email_method" ).change(function() {
 
 
     case 'pg-post':
+        if($user['user_type'] != 'Admin'){
+            r2(U."dashboard",'e',$_L['You do not have permission']);
+        }
         if($_app_stage == 'Demo'){
             r2(U.'settings/app','e',$_L['disabled_in_demo']);
         }
@@ -1724,9 +1761,15 @@ $( "#email_method" ).change(function() {
             }
             $d->name = $name;
           //  $d->settings = _post('settings');
-            $d->value = _post('value');
+            $new_value = _post('value');
+            $new_c1 = _post('c1');
+            if ($d->processor !== 'asaas' || $new_value !== '') {
+                $d->value = $new_value;
+            }
             $d->status = _post('status');
-            $d->c1 = _post('c1');
+            if ($d->processor !== 'asaas' || $new_c1 !== '') {
+                $d->c1 = $new_c1;
+            }
             $d->c2 = _post('c2');
             $d->c3 = _post('c3');
             $d->c4 = _post('c4');
